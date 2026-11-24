@@ -22,8 +22,17 @@ pub enum NetworkMode {
     None,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Backend {
+    #[default]
+    Podman,
+    /// Experimental: bubblewrap over the host's read-only /usr and /etc; no image.
+    Bwrap,
+}
+
 #[derive(Debug, Clone)]
 pub struct SandboxConfig {
+    pub backend: Backend,
     pub image: Option<String>,
     pub workspace_dir: PathBuf,
     pub extra_mounts: Vec<Mount>,
@@ -33,8 +42,105 @@ pub struct SandboxConfig {
     pub tty: bool,
 }
 
-/// Wraps a command in a `podman run` invocation with security hardening.
+/// Wraps a command so it runs inside the sandbox selected by `config.backend`.
 pub fn wrap_command(command: &[String], config: &SandboxConfig) -> Vec<String> {
+    match config.backend {
+        Backend::Podman => wrap_podman(command, config),
+        Backend::Bwrap => wrap_bwrap(command, config, Path::new("/")),
+    }
+}
+
+/// Mirrors podman's layout (`/workspace`, `/home/sandbox`, tmpfs scratch dirs) so
+/// workflows behave the same under both backends. The sandbox root starts empty:
+/// only the host's /usr and /etc (read-only) and explicit mounts are visible,
+/// which hides $HOME and every socket under /run/user.
+///
+/// `host_root` is where the host's top-level dirs are inspected; tests point it at
+/// a fixture to exercise merged and split /usr layouts.
+fn wrap_bwrap(command: &[String], config: &SandboxConfig, host_root: &Path) -> Vec<String> {
+    let mut args: Vec<String> = vec!["bwrap".into(), "--die-with-parent".into()];
+    if !config.tty {
+        // Detaches from the controlling terminal so the sandbox can't inject
+        // keystrokes into it (TIOCSTI).
+        args.push("--new-session".into());
+    }
+    args.push("--unshare-all".into());
+    if matches!(config.network, NetworkMode::Bridge) {
+        args.push("--share-net".into());
+    }
+
+    for dir in ["/usr", "/etc"] {
+        args.extend(["--ro-bind-try".into(), dir.into(), dir.into()]);
+    }
+    for dir in ["/bin", "/sbin", "/lib", "/lib32", "/lib64"] {
+        let host = host_root.join(dir.trim_start_matches('/'));
+        match std::fs::read_link(&host) {
+            Ok(target) => {
+                args.extend(["--symlink".into(), target.display().to_string(), dir.into()])
+            }
+            Err(_) => args.extend(["--ro-bind-try".into(), dir.into(), dir.into()]),
+        }
+    }
+
+    args.extend(
+        [
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--tmpfs",
+            "/run",
+            "--tmpfs",
+            "/home/sandbox",
+        ]
+        .map(String::from),
+    );
+    if matches!(config.network, NetworkMode::Bridge) {
+        // /etc/resolv.conf usually points into /run, which is a fresh tmpfs here.
+        args.extend(
+            [
+                "--ro-bind-try",
+                "/run/systemd/resolve",
+                "/run/systemd/resolve",
+            ]
+            .map(String::from),
+        );
+    }
+
+    args.extend([
+        "--bind".into(),
+        config.workspace_dir.display().to_string(),
+        "/workspace".into(),
+    ]);
+    for mount in &config.extra_mounts {
+        let flag = if mount.read_only {
+            "--ro-bind"
+        } else {
+            "--bind"
+        };
+        args.extend([
+            flag.into(),
+            mount.host.display().to_string(),
+            mount.container.display().to_string(),
+        ]);
+    }
+
+    args.push("--clearenv".into());
+    if !config.env_vars.iter().any(|(k, _)| k == "PATH") {
+        args.extend(["--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin"].map(String::from));
+    }
+    for (key, value) in &config.env_vars {
+        args.extend(["--setenv".into(), key.clone(), value.clone()]);
+    }
+
+    args.extend(["--chdir".into(), "/workspace".into(), "--".into()]);
+    args.extend_from_slice(command);
+    args
+}
+
+fn wrap_podman(command: &[String], config: &SandboxConfig) -> Vec<String> {
     let image = config.image.as_deref().unwrap_or(DEFAULT_IMAGE);
 
     let mut args = vec![
@@ -200,6 +306,7 @@ mod tests {
 
     fn basic_config() -> SandboxConfig {
         SandboxConfig {
+            backend: Backend::Podman,
             image: None,
             workspace_dir: PathBuf::from("/home/user/project"),
             extra_mounts: vec![],
@@ -431,5 +538,206 @@ mod tests {
             parse_network_mode("anything"),
             NetworkMode::Bridge
         ));
+    }
+
+    // ── bwrap backend ──────────────────────────────────────────────────────
+
+    fn bwrap_config() -> SandboxConfig {
+        SandboxConfig {
+            backend: Backend::Bwrap,
+            ..basic_config()
+        }
+    }
+
+    fn has_seq(args: &[String], seq: &[&str]) -> bool {
+        args.windows(seq.len())
+            .any(|w| w.iter().zip(seq).all(|(a, b)| a == b))
+    }
+
+    fn cmd(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn bwrap_runs_command_in_workspace_with_fresh_home() {
+        // GIVEN
+        let config = bwrap_config();
+
+        // WHEN
+        let args = wrap_command(&cmd(&["claude", "-p", "hi"]), &config);
+
+        // THEN
+        assert_eq!(args[0], "bwrap");
+        assert!(has_seq(&args, &["--unshare-all"]));
+        assert!(has_seq(
+            &args,
+            &["--bind", "/home/user/project", "/workspace"]
+        ));
+        assert!(has_seq(&args, &["--tmpfs", "/home/sandbox"]));
+        assert!(has_seq(&args, &["--ro-bind-try", "/usr", "/usr"]));
+        assert!(has_seq(
+            &args,
+            &["--chdir", "/workspace", "--", "claude", "-p", "hi"]
+        ));
+        assert!(args.ends_with(&cmd(&["claude", "-p", "hi"])));
+    }
+
+    #[test]
+    fn bwrap_bridge_shares_network_and_dns() {
+        // GIVEN
+        let config = bwrap_config();
+
+        // WHEN
+        let args = wrap_command(&cmd(&["true"]), &config);
+
+        // THEN
+        assert!(has_seq(&args, &["--share-net"]));
+        assert!(has_seq(&args, &["--ro-bind-try", "/run/systemd/resolve"]));
+    }
+
+    #[test]
+    fn bwrap_network_none_keeps_network_unshared() {
+        // GIVEN
+        let config = SandboxConfig {
+            network: NetworkMode::None,
+            ..bwrap_config()
+        };
+
+        // WHEN
+        let args = wrap_command(&cmd(&["true"]), &config);
+
+        // THEN
+        assert!(!args.contains(&"--share-net".to_string()));
+        assert!(!args.contains(&"/run/systemd/resolve".to_string()));
+    }
+
+    #[test]
+    fn bwrap_clears_env_and_sets_only_configured_vars() {
+        // GIVEN
+        let config = SandboxConfig {
+            env_vars: vec![("JIRA_PAT".into(), "secret".into())],
+            ..bwrap_config()
+        };
+
+        // WHEN
+        let args = wrap_command(&cmd(&["true"]), &config);
+
+        // THEN
+        assert!(has_seq(&args, &["--clearenv"]));
+        assert!(has_seq(&args, &["--setenv", "JIRA_PAT", "secret"]));
+        assert!(has_seq(
+            &args,
+            &["--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin"]
+        ));
+    }
+
+    #[test]
+    fn bwrap_keeps_configured_path() {
+        // GIVEN
+        let config = SandboxConfig {
+            env_vars: vec![("PATH".into(), "/opt/scripts:/usr/bin".into())],
+            ..bwrap_config()
+        };
+
+        // WHEN
+        let args = wrap_command(&cmd(&["true"]), &config);
+
+        // THEN
+        let path_settings = args.iter().filter(|a| *a == "PATH").count();
+        assert_eq!(path_settings, 1);
+        assert!(has_seq(
+            &args,
+            &["--setenv", "PATH", "/opt/scripts:/usr/bin"]
+        ));
+    }
+
+    #[test]
+    fn bwrap_extra_mounts_respect_read_only() {
+        // GIVEN
+        let config = SandboxConfig {
+            extra_mounts: vec![
+                Mount {
+                    host: "/pkg".into(),
+                    container: "/opt/scripts".into(),
+                    read_only: true,
+                },
+                Mount {
+                    host: "/home/u/.claude".into(),
+                    container: "/home/sandbox/.claude".into(),
+                    read_only: false,
+                },
+            ],
+            ..bwrap_config()
+        };
+
+        // WHEN
+        let args = wrap_command(&cmd(&["true"]), &config);
+
+        // THEN
+        assert!(has_seq(&args, &["--ro-bind", "/pkg", "/opt/scripts"]));
+        assert!(has_seq(
+            &args,
+            &["--bind", "/home/u/.claude", "/home/sandbox/.claude"]
+        ));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn bwrap_mirrors_host_top_level_layout() {
+        // GIVEN a host with merged /bin but a real /lib64 directory
+        let root = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("usr/bin", root.path().join("bin")).unwrap();
+        std::fs::create_dir(root.path().join("lib64")).unwrap();
+
+        // WHEN
+        let args = wrap_bwrap(&cmd(&["true"]), &bwrap_config(), root.path());
+
+        // THEN
+        assert!(has_seq(&args, &["--symlink", "usr/bin", "/bin"]));
+        assert!(has_seq(&args, &["--ro-bind-try", "/lib64", "/lib64"]));
+    }
+
+    /// Runs the real bwrap; skipped where it is missing or user namespaces are blocked.
+    #[test]
+    fn bwrap_sandbox_hides_home_and_allows_workspace_writes() {
+        let usable = std::process::Command::new("bwrap")
+            .args(["--ro-bind", "/", "/", "--unshare-user", "true"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !usable {
+            eprintln!("skipping: bwrap unavailable");
+            return;
+        }
+
+        // GIVEN
+        let workspace = tempfile::tempdir().unwrap();
+        let scripts = tempfile::tempdir().unwrap();
+        std::fs::write(scripts.path().join("poll.sh"), "").unwrap();
+        let home = std::env::var("HOME").unwrap();
+        let config = SandboxConfig {
+            workspace_dir: workspace.path().to_path_buf(),
+            network: NetworkMode::None,
+            extra_mounts: vec![Mount {
+                host: scripts.path().to_path_buf(),
+                container: "/opt/scripts".into(),
+                read_only: true,
+            }],
+            ..bwrap_config()
+        };
+        let script = format!(
+            "test ! -e '{home}' && test -e /opt/scripts/poll.sh && touch /workspace/written \
+             && ! touch /usr/forbidden 2>/dev/null"
+        );
+
+        // WHEN
+        let args = wrap_command(&cmd(&["sh", "-c", &script]), &config);
+        let status = std::process::Command::new(&args[0])
+            .args(&args[1..])
+            .status()
+            .unwrap();
+
+        // THEN
+        assert!(status.success(), "sandbox checks failed: {args:?}");
+        assert!(workspace.path().join("written").exists());
     }
 }

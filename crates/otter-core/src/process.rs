@@ -157,7 +157,12 @@ pub fn build_subprocess_command(
     if let Some(sandbox) = sandbox_config {
         let mut sandbox = sandbox.clone();
         sandbox.env_vars.extend(secrets.iter().cloned());
-        let wrapped = agentbox::wrap_command(cmd_args, &sandbox);
+        let cmd_args = if sandbox.backend == agentbox::Backend::Bwrap {
+            expose_host_binary(cmd_args, login_path(), &mut sandbox.extra_mounts)
+        } else {
+            cmd_args.to_vec()
+        };
+        let wrapped = agentbox::wrap_command(&cmd_args, &sandbox);
         let mut cmd = tokio::process::Command::new(&wrapped[0]);
         cmd.args(&wrapped[1..]);
         inject_isolated_env(&mut cmd, &[], false);
@@ -171,9 +176,108 @@ pub fn build_subprocess_command(
     }
 }
 
+/// The bwrap sandbox only sees the host's /usr and /etc, so tools installed
+/// elsewhere (e.g. `claude` under ~/.local or linuxbrew) would be missing. Resolve
+/// the program on the host PATH and bind its directory read-only at the same path;
+/// the agent then runs the exact version the host has.
+///
+/// Programs that don't resolve on the host PATH are left alone; they may be
+/// companion scripts that only exist on the sandbox PATH.
+fn expose_host_binary(
+    cmd_args: &[String],
+    host_path: &str,
+    mounts: &mut Vec<agentbox::Mount>,
+) -> Vec<String> {
+    let program = Path::new(&cmd_args[0]);
+    let found = if program.is_absolute() {
+        Some(program.to_path_buf())
+    } else {
+        std::env::split_paths(host_path)
+            .map(|dir| dir.join(program))
+            .find(|p| p.is_file())
+    };
+    let Some(resolved) = found.and_then(|p| p.canonicalize().ok()) else {
+        return cmd_args.to_vec();
+    };
+    let already_visible = ["/usr/", "/etc/"]
+        .iter()
+        .any(|prefix| resolved.starts_with(prefix));
+    if !already_visible {
+        if let Some(dir) = resolved.parent() {
+            mounts.push(agentbox::Mount {
+                host: dir.to_path_buf(),
+                container: dir.to_path_buf(),
+                read_only: true,
+            });
+        }
+    }
+    let mut args = cmd_args.to_vec();
+    args[0] = resolved.display().to_string();
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn expose_host_binary_mounts_dir_of_resolved_symlink_target() {
+        // GIVEN a tool installed outside /usr and linked from a PATH dir
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let versions = root.join("share/claude/versions");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&versions).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(versions.join("2.1.0"), "").unwrap();
+        std::os::unix::fs::symlink(versions.join("2.1.0"), bin.join("claude")).unwrap();
+        let mut mounts = vec![];
+
+        // WHEN
+        let args = expose_host_binary(
+            &["claude".into(), "-p".into()],
+            bin.to_str().unwrap(),
+            &mut mounts,
+        );
+
+        // THEN
+        assert_eq!(
+            args,
+            vec![versions.join("2.1.0").display().to_string(), "-p".into()]
+        );
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].host, versions);
+        assert_eq!(mounts[0].container, versions);
+        assert!(mounts[0].read_only);
+    }
+
+    #[test]
+    fn expose_host_binary_leaves_unknown_program_untouched() {
+        // GIVEN a companion script that only exists on the sandbox PATH
+        let mut mounts = vec![];
+
+        // WHEN
+        let args = expose_host_binary(&["poll.sh".into()], "/nonexistent", &mut mounts);
+
+        // THEN
+        assert_eq!(args, vec!["poll.sh".to_string()]);
+        assert!(mounts.is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn expose_host_binary_skips_mount_for_system_binaries() {
+        // GIVEN
+        let mut mounts = vec![];
+
+        // WHEN
+        let args = expose_host_binary(&["sh".into()], "/usr/bin:/bin", &mut mounts);
+
+        // THEN
+        assert!(args[0].starts_with("/usr/"), "resolved to {}", args[0]);
+        assert!(mounts.is_empty());
+    }
 
     #[test]
     #[cfg(unix)]
