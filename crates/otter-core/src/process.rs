@@ -183,7 +183,7 @@ pub fn build_subprocess_command(
 
 /// The bwrap sandbox only sees the host's /usr and /etc, so tools installed
 /// elsewhere (e.g. `claude` under ~/.local or linuxbrew) would be missing. Resolve
-/// the program on the host PATH and bind its file read-only at the same path;
+/// the program on the host PATH and bind its file read-only at the invocation path;
 /// the agent then runs the exact version the host has.
 ///
 /// Programs that don't resolve on the host PATH are left alone; they may be
@@ -215,21 +215,29 @@ fn expose_host_binary(
             .map(|dir| dir.join(program))
             .find(|p| is_executable(p))
     };
-    let Some(resolved) = found.and_then(|p| p.canonicalize().ok()) else {
+    let Some(invocation) = found.and_then(|p| std::path::absolute(p).ok()) else {
         return cmd_args.to_vec();
     };
-    let already_visible = ["/usr/", "/etc/"]
-        .iter()
-        .any(|prefix| resolved.starts_with(prefix));
-    if !already_visible {
+    let Ok(resolved) = invocation.canonicalize() else {
+        return cmd_args.to_vec();
+    };
+    let visible = |path: &Path| path.starts_with("/usr") || path.starts_with("/etc");
+    if !visible(&invocation) || !visible(&resolved) {
+        // Visible symlinks need their target mounted. Elsewhere, expose the file
+        // directly at its invocation path without exposing its parent directory.
+        let destination = if visible(&invocation) {
+            resolved.clone()
+        } else {
+            invocation.clone()
+        };
         mounts.push(agentbox::Mount {
-            host: resolved.clone(),
-            container: resolved.clone(),
+            host: resolved,
+            container: destination,
             read_only: true,
         });
     }
     let mut args = cmd_args.to_vec();
-    args[0] = resolved.display().to_string();
+    args[0] = invocation.display().to_string();
     args
 }
 
@@ -307,10 +315,7 @@ mod tests {
                 assert_eq!(args[0], "/opt/scripts/git");
                 assert!(mounts.is_empty());
             } else {
-                assert_eq!(
-                    args[0],
-                    host_binary.canonicalize().unwrap().to_str().unwrap()
-                );
+                assert_eq!(args[0], host_binary.to_str().unwrap());
             }
         }
     }
@@ -347,12 +352,37 @@ mod tests {
         // THEN
         assert_eq!(
             args,
-            vec![versions.join("2.1.0").display().to_string(), "-p".into()]
+            vec![bin.join("claude").display().to_string(), "-p".into()]
         );
         assert_eq!(mounts.len(), 1);
         assert_eq!(mounts[0].host, versions.join("2.1.0"));
-        assert_eq!(mounts[0].container, versions.join("2.1.0"));
+        assert_eq!(mounts[0].container, bin.join("claude"));
         assert!(mounts[0].read_only);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn expose_host_binary_preserves_alias_of_system_binary() {
+        let root = tempfile::tempdir().unwrap();
+        let alias = root.path().canonicalize().unwrap().join("sh");
+        std::os::unix::fs::symlink("/bin/sh", &alias).unwrap();
+        for program in ["sh".to_string(), alias.display().to_string()] {
+            let mut mounts = vec![];
+            let args = expose_host_binary(
+                &[program, "-c".into(), "true".into()],
+                alias.parent().unwrap().to_str().unwrap(),
+                None,
+                &mut mounts,
+            );
+            assert_eq!(
+                args,
+                vec![alias.display().to_string(), "-c".into(), "true".into()]
+            );
+            assert_eq!(mounts.len(), 1);
+            assert_eq!(mounts[0].host, alias.canonicalize().unwrap());
+            assert_eq!(mounts[0].container, alias);
+            assert!(mounts[0].read_only);
+        }
     }
 
     #[test]
@@ -382,15 +412,7 @@ mod tests {
             None,
             &mut mounts,
         );
-        assert_eq!(
-            args[0],
-            dirs[2]
-                .join("tool")
-                .canonicalize()
-                .unwrap()
-                .to_str()
-                .unwrap()
-        );
+        assert_eq!(args[0], dirs[2].join("tool").to_str().unwrap());
         assert_eq!(mounts.len(), 1);
     }
 
