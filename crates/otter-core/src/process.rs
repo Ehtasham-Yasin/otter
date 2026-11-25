@@ -158,7 +158,12 @@ pub fn build_subprocess_command(
         let mut sandbox = sandbox.clone();
         sandbox.env_vars.extend(secrets.iter().cloned());
         let cmd_args = if sandbox.backend == agentbox::Backend::Bwrap {
-            expose_host_binary(cmd_args, login_path(), &mut sandbox.extra_mounts)
+            expose_host_binary(
+                cmd_args,
+                login_path(),
+                scripts_dir,
+                &mut sandbox.extra_mounts,
+            )
         } else {
             cmd_args.to_vec()
         };
@@ -186,9 +191,20 @@ pub fn build_subprocess_command(
 fn expose_host_binary(
     cmd_args: &[String],
     host_path: &str,
+    scripts_dir: Option<&Path>,
     mounts: &mut Vec<agentbox::Mount>,
 ) -> Vec<String> {
     let program = Path::new(&cmd_args[0]);
+    if !cmd_args[0].contains('/')
+        && scripts_dir.is_some_and(|dir| is_executable(&dir.join(program)))
+    {
+        let mut args = cmd_args.to_vec();
+        args[0] = Path::new("/opt/scripts")
+            .join(program)
+            .display()
+            .to_string();
+        return args;
+    }
     let found = if program.is_absolute() {
         Some(program.to_path_buf())
     } else {
@@ -214,9 +230,59 @@ fn expose_host_binary(
     args
 }
 
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{accessat, Access, AtFlags, CWD};
+        path.is_file() && accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn expose_host_binary_prefers_executable_companion_script() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scripts = tempfile::tempdir().unwrap();
+        let host = tempfile::tempdir().unwrap();
+        let companion = scripts.path().join("git");
+        let host_binary = host.path().join("git");
+        std::fs::write(&companion, "#!/bin/sh\n").unwrap();
+        std::fs::write(&host_binary, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&host_binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for executable in [true, false] {
+            std::fs::set_permissions(
+                &companion,
+                std::fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }),
+            )
+            .unwrap();
+            let mut mounts = vec![];
+            let args = expose_host_binary(
+                &["git".into(), "status".into()],
+                host.path().to_str().unwrap(),
+                Some(scripts.path()),
+                &mut mounts,
+            );
+            assert_eq!(args[1], "status");
+            if executable {
+                assert_eq!(args[0], "/opt/scripts/git");
+                assert!(mounts.is_empty());
+            } else {
+                assert_eq!(
+                    args[0],
+                    host_binary.canonicalize().unwrap().to_str().unwrap()
+                );
+            }
+        }
+    }
 
     #[test]
     #[cfg(unix)]
@@ -236,6 +302,7 @@ mod tests {
         let args = expose_host_binary(
             &["claude".into(), "-p".into()],
             bin.to_str().unwrap(),
+            None,
             &mut mounts,
         );
 
@@ -256,7 +323,7 @@ mod tests {
         let mut mounts = vec![];
 
         // WHEN
-        let args = expose_host_binary(&["poll.sh".into()], "/nonexistent", &mut mounts);
+        let args = expose_host_binary(&["poll.sh".into()], "/nonexistent", None, &mut mounts);
 
         // THEN
         assert_eq!(args, vec!["poll.sh".to_string()]);
@@ -270,7 +337,7 @@ mod tests {
         let mut mounts = vec![];
 
         // WHEN
-        let args = expose_host_binary(&["sh".into()], "/usr/bin:/bin", &mut mounts);
+        let args = expose_host_binary(&["sh".into()], "/usr/bin:/bin", None, &mut mounts);
 
         // THEN
         assert!(args[0].starts_with("/usr/"), "resolved to {}", args[0]);
