@@ -163,6 +163,7 @@ pub fn build_subprocess_command(
                 login_path(),
                 scripts_dir,
                 &mut sandbox.extra_mounts,
+                working_dir,
             )
         } else {
             cmd_args.to_vec()
@@ -193,6 +194,7 @@ fn expose_host_binary(
     host_path: &str,
     scripts_dir: Option<&Path>,
     mounts: &mut Vec<agentbox::Mount>,
+    working_dir: &Path,
 ) -> Vec<String> {
     let program = Path::new(&cmd_args[0]);
     if program.is_relative() && cmd_args[0].contains('/') {
@@ -212,7 +214,7 @@ fn expose_host_binary(
         Some(program.to_path_buf())
     } else {
         std::env::split_paths(host_path)
-            .map(|dir| dir.join(program))
+            .map(|dir| working_dir.join(dir).join(program))
             .find(|p| is_executable(p))
     };
     let Some(invocation) = found.and_then(|p| std::path::absolute(p).ok()) else {
@@ -259,6 +261,27 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn expose_host_binary_resolves_relative_path_entries_from_workspace() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let workspace = workspace.path().canonicalize().unwrap();
+        std::fs::create_dir(workspace.join("bin")).unwrap();
+        for entry in ["", ".", "bin"] {
+            let tool = workspace.join(entry).join("tool");
+            std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut mounts = vec![];
+            let args = expose_host_binary(&["tool".into()], entry, None, &mut mounts, &workspace);
+            assert_ne!(args[0], "tool");
+            assert_eq!(mounts.len(), 1);
+            assert_eq!(mounts[0].host, tool.canonicalize().unwrap());
+            assert_eq!(mounts[0].container, Path::new(&args[0]));
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn expose_host_binary_leaves_relative_paths_for_workspace_resolution() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -278,6 +301,7 @@ mod tests {
                     host.path().to_str().unwrap(),
                     Some(host.path()),
                     &mut mounts,
+                    Path::new("/"),
                 ),
                 command,
             );
@@ -310,6 +334,7 @@ mod tests {
                 host.to_str().unwrap(),
                 Some(scripts.path()),
                 &mut mounts,
+                Path::new("/"),
             );
             assert_eq!(args[1], "status");
             if executable {
@@ -348,6 +373,7 @@ mod tests {
             bin.to_str().unwrap(),
             None,
             &mut mounts,
+            Path::new("/"),
         );
 
         // THEN
@@ -378,6 +404,7 @@ mod tests {
             "",
             None,
             &mut mounts,
+            Path::new("/"),
         );
 
         // The command names the mounted file directly; none of the symlink chain
@@ -402,6 +429,7 @@ mod tests {
                 alias.parent().unwrap().to_str().unwrap(),
                 None,
                 &mut mounts,
+                Path::new("/"),
             );
             assert_eq!(
                 args,
@@ -441,6 +469,7 @@ mod tests {
             host_path.to_str().unwrap(),
             None,
             &mut mounts,
+            Path::new("/"),
         );
         assert_eq!(args[0], dirs[2].join("tool").to_str().unwrap());
         assert_eq!(mounts.len(), 1);
@@ -452,7 +481,13 @@ mod tests {
         let mut mounts = vec![];
 
         // WHEN
-        let args = expose_host_binary(&["poll.sh".into()], "/nonexistent", None, &mut mounts);
+        let args = expose_host_binary(
+            &["poll.sh".into()],
+            "/nonexistent",
+            None,
+            &mut mounts,
+            Path::new("/"),
+        );
 
         // THEN
         assert_eq!(args, vec!["poll.sh".to_string()]);
@@ -471,7 +506,7 @@ mod tests {
             checked += 1;
             let resolved = invocation.canonicalize().unwrap();
             let mut mounts = vec![];
-            let args = expose_host_binary(&["sh".into()], dir, None, &mut mounts);
+            let args = expose_host_binary(&["sh".into()], dir, None, &mut mounts, Path::new("/"));
 
             let destination = if invocation != resolved {
                 PathBuf::from("/opt/otter/bin/sh")
