@@ -96,11 +96,13 @@ fn wrap_bwrap(command: &[String], config: &SandboxConfig, host_root: &Path) -> V
         .map(String::from),
     );
     if matches!(config.network, NetworkMode::Bridge) {
-        // Preserve the target of /etc/resolv.conf even outside the visible /etc.
+        // Mount at the first hidden link target, bypassing any further hidden
+        // symlinks. Mounting only the canonical target leaves those links broken.
         if let Ok(resolver) = host_root.join("etc/resolv.conf").canonicalize() {
             if let Ok(relative) = resolver.strip_prefix(host_root) {
-                let target = Path::new("/").join(relative).display().to_string();
-                args.extend(["--ro-bind-try".into(), target.clone(), target]);
+                let source = Path::new("/").join(relative).display().to_string();
+                let target = resolver_mount_destination(host_root);
+                args.extend(["--ro-bind-try".into(), source, target.display().to_string()]);
             }
         }
     }
@@ -134,6 +136,37 @@ fn wrap_bwrap(command: &[String], config: &SandboxConfig, host_root: &Path) -> V
     args.extend(["--chdir".into(), "/workspace".into(), "--".into()]);
     args.extend_from_slice(command);
     args
+}
+
+fn resolver_mount_destination(host_root: &Path) -> PathBuf {
+    use std::collections::VecDeque;
+
+    let mut remaining: VecDeque<_> = Path::new("/etc/resolv.conf")
+        .components()
+        .map(|part| part.as_os_str().to_os_string())
+        .collect();
+    let mut destination = PathBuf::new();
+    while let Some(part) = remaining.pop_front() {
+        if part == ".." {
+            destination.pop();
+            continue;
+        }
+        destination.push(part);
+        if destination != Path::new("/") && !destination.starts_with("/etc") {
+            // The rest of this path is absent from the sandbox, so expose the
+            // resolver file here rather than recreating the hidden link chain.
+            destination.extend(remaining);
+            break;
+        }
+        let host = host_root.join(destination.strip_prefix("/").unwrap());
+        if let Ok(target) = std::fs::read_link(host) {
+            destination.pop();
+            for part in target.components().rev() {
+                remaining.push_front(part.as_os_str().to_os_string());
+            }
+        }
+    }
+    destination
 }
 
 fn wrap_podman(command: &[String], config: &SandboxConfig) -> Vec<String> {
@@ -629,6 +662,38 @@ mod tests {
             let args = wrap_bwrap(&cmd(&["true"]), &isolated, &root);
             assert!(!args.contains(&destination));
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn bwrap_dns_bypasses_hidden_intermediate_links() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("etc/alternatives")).unwrap();
+        std::fs::create_dir_all(root.join("run/NetworkManager")).unwrap();
+        std::fs::create_dir_all(root.join("run/real")).unwrap();
+        std::fs::write(root.join("run/real/resolv.conf"), "nameserver 127.0.0.53\n").unwrap();
+        std::os::unix::fs::symlink(
+            "../real/resolv.conf",
+            root.join("run/NetworkManager/current"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../run/NetworkManager/current",
+            root.join("etc/alternatives/dns"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("alternatives/dns", root.join("etc/resolv.conf")).unwrap();
+
+        let args = wrap_bwrap(&cmd(&["true"]), &bwrap_config(), &root);
+        assert!(has_seq(
+            &args,
+            &[
+                "--ro-bind-try",
+                "/run/real/resolv.conf",
+                "/run/NetworkManager/current"
+            ]
+        ));
     }
 
     #[test]
