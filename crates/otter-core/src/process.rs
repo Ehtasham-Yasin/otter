@@ -184,8 +184,8 @@ pub fn build_subprocess_command(
 
 /// The bwrap sandbox only sees the host's /usr and /etc, so tools installed
 /// elsewhere (e.g. `claude` under ~/.local or linuxbrew) would be missing. Resolve
-/// the program on the host PATH and bind its file read-only. Symlinked programs
-/// get a standalone path with the original basename, avoiding hidden link targets.
+/// the program on the host PATH and bind its file read-only at the first hidden
+/// path in its symlink chain. Visible links and the invocation path stay intact.
 ///
 /// Programs that don't resolve on the host PATH are left alone; they may be
 /// companion scripts that only exist on the sandbox PATH.
@@ -223,15 +223,11 @@ fn expose_host_binary(
     let Ok(resolved) = invocation.canonicalize() else {
         return cmd_args.to_vec();
     };
-    let visible = |path: &Path| path.starts_with("/usr") || path.starts_with("/etc");
-    // Even a visible final target may be reached through hidden intermediate
-    // symlinks. Bypass the whole chain while retaining the applet name in argv[0].
-    let destination = if invocation != resolved {
-        Path::new("/opt/otter/bin").join(invocation.file_name().unwrap())
-    } else {
-        invocation.clone()
-    };
-    if destination != invocation || !visible(&invocation) {
+    let destination = agentbox::resolve_visible_host_path(&invocation);
+    let visible = ["/etc", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64"]
+        .iter()
+        .any(|root| destination.starts_with(root));
+    if destination != resolved || !visible {
         mounts.push(agentbox::Mount {
             host: resolved,
             container: destination.clone(),
@@ -239,7 +235,7 @@ fn expose_host_binary(
         });
     }
     let mut args = cmd_args.to_vec();
-    args[0] = destination.display().to_string();
+    args[0] = invocation.display().to_string();
     args
 }
 
@@ -491,10 +487,13 @@ mod tests {
         );
 
         // THEN
-        assert_eq!(args, vec!["/opt/otter/bin/claude".to_string(), "-p".into()]);
+        assert_eq!(
+            args,
+            vec![bin.join("claude").display().to_string(), "-p".into()]
+        );
         assert_eq!(mounts.len(), 1);
         assert_eq!(mounts[0].host, versions.join("2.1.0"));
-        assert_eq!(mounts[0].container, Path::new("/opt/otter/bin/claude"));
+        assert_eq!(mounts[0].container, bin.join("claude"));
         assert!(mounts[0].read_only);
     }
 
@@ -521,9 +520,9 @@ mod tests {
             Path::new("/"),
         );
 
-        // The command names the mounted file directly; none of the symlink chain
-        // is needed in the sandbox, and the shell applet still sees the name sh.
-        assert_eq!(args[0], "/opt/otter/bin/sh");
+        // This invocation is outside the system mounts, so bind the file directly
+        // there. No hidden links are needed and the applet name stays sh.
+        assert_eq!(args[0], bin.join("sh").to_str().unwrap());
         assert_eq!(mounts.len(), 1);
         assert_eq!(mounts[0].container, Path::new(&args[0]));
         assert_eq!(mounts[0].host, Path::new("/bin/sh").canonicalize().unwrap());
@@ -547,11 +546,11 @@ mod tests {
             );
             assert_eq!(
                 args,
-                vec!["/opt/otter/bin/sh".to_string(), "-c".into(), "true".into()]
+                vec![alias.display().to_string(), "-c".into(), "true".into()]
             );
             assert_eq!(mounts.len(), 1);
             assert_eq!(mounts[0].host, alias.canonicalize().unwrap());
-            assert_eq!(mounts[0].container, Path::new("/opt/otter/bin/sh"));
+            assert_eq!(mounts[0].container, alias);
             assert!(mounts[0].read_only);
         }
     }
@@ -622,13 +621,13 @@ mod tests {
             let mut mounts = vec![];
             let args = expose_host_binary(&["sh".into()], dir, None, &mut mounts, Path::new("/"));
 
-            let destination = if invocation != resolved {
-                PathBuf::from("/opt/otter/bin/sh")
-            } else {
-                invocation.clone()
-            };
-            assert_eq!(args[0], destination.to_str().unwrap());
-            if dir == "/usr/bin" && invocation == resolved {
+            assert_eq!(args[0], invocation.to_str().unwrap());
+            let destination = agentbox::resolve_visible_host_path(&invocation);
+            if ["/etc", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64"]
+                .iter()
+                .any(|root| resolved.starts_with(root))
+                && destination == resolved
+            {
                 assert!(mounts.is_empty());
             } else {
                 assert_eq!(mounts.len(), 1);

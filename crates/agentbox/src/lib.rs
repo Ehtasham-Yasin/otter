@@ -101,7 +101,7 @@ fn wrap_bwrap(command: &[String], config: &SandboxConfig, host_root: &Path) -> V
         if let Ok(resolver) = host_root.join("etc/resolv.conf").canonicalize() {
             if let Ok(relative) = resolver.strip_prefix(host_root) {
                 let source = Path::new("/").join(relative).display().to_string();
-                let target = resolver_mount_destination(host_root);
+                let target = resolve_visible_host_path_at(Path::new("/etc/resolv.conf"), host_root);
                 args.extend(["--ro-bind-try".into(), source, target.display().to_string()]);
             }
         }
@@ -138,10 +138,16 @@ fn wrap_bwrap(command: &[String], config: &SandboxConfig, host_root: &Path) -> V
     args
 }
 
-fn resolver_mount_destination(host_root: &Path) -> PathBuf {
+/// Resolve links in the sandbox's visible system directories, stopping at the
+/// first hidden path. Callers must first verify that the host path resolves.
+pub fn resolve_visible_host_path(path: &Path) -> PathBuf {
+    resolve_visible_host_path_at(path, Path::new("/"))
+}
+
+fn resolve_visible_host_path_at(path: &Path, host_root: &Path) -> PathBuf {
     use std::collections::VecDeque;
 
-    let mut remaining: VecDeque<_> = Path::new("/etc/resolv.conf")
+    let mut remaining: VecDeque<_> = path
         .components()
         .map(|part| part.as_os_str().to_os_string())
         .collect();
@@ -152,9 +158,12 @@ fn resolver_mount_destination(host_root: &Path) -> PathBuf {
             continue;
         }
         destination.push(part);
-        if destination != Path::new("/") && !destination.starts_with("/etc") {
+        let visible = ["/etc", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64"]
+            .iter()
+            .any(|root| destination.starts_with(root));
+        if destination != Path::new("/") && !visible {
             // The rest of this path is absent from the sandbox, so expose the
-            // resolver file here rather than recreating the hidden link chain.
+            // file here rather than recreating the hidden link chain.
             destination.extend(remaining);
             break;
         }
@@ -694,6 +703,122 @@ mod tests {
                 "/run/NetworkManager/current"
             ]
         ));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn visible_host_links_stop_at_the_first_hidden_target() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        for dir in [
+            "usr/bin",
+            "usr/share/tool",
+            "opt/tool/versions",
+            "etc/alternatives",
+        ] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        // A script that uses adjacent files must retain its visible location.
+        symlink("../share/tool/main.js", root.path().join("usr/bin/tool")).unwrap();
+        assert_eq!(
+            resolve_visible_host_path_at(Path::new("/usr/bin/tool"), root.path()),
+            Path::new("/usr/share/tool/main.js")
+        );
+
+        // The target goes hidden, then returns to a visible system directory.
+        symlink("/opt/tool/current", root.path().join("usr/bin/hidden")).unwrap();
+        symlink("/usr/bin/tool", root.path().join("opt/tool/current")).unwrap();
+        assert_eq!(
+            resolve_visible_host_path_at(Path::new("/usr/bin/hidden"), root.path()),
+            Path::new("/opt/tool/current")
+        );
+
+        // A directory symlink can also leave the visible filesystem.
+        symlink("/opt/tool/versions", root.path().join("usr/bin/tools")).unwrap();
+        assert_eq!(
+            resolve_visible_host_path_at(Path::new("/usr/bin/tools/v1"), root.path()),
+            Path::new("/opt/tool/versions/v1")
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires bwrap and permission to create user namespaces"]
+    fn bwrap_live_visible_and_hidden_executable_links() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        for dir in [
+            "usr/local/bin",
+            "usr/local/share/tool",
+            "opt/tool/versions",
+            "workspace",
+        ] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        for (file, body) in [
+            (
+                "usr/local/share/tool/main.sh",
+                "cat \"$(dirname \"$(readlink -f \"$0\")\")/data\"",
+            ),
+            ("opt/tool/versions/v1", "printf hidden"),
+        ] {
+            let path = root.path().join(file);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(root.path().join("usr/local/share/tool/data"), "visible").unwrap();
+        symlink(
+            "../share/tool/main.sh",
+            root.path().join("usr/local/bin/tool"),
+        )
+        .unwrap();
+        symlink(
+            "../../../opt/tool/current",
+            root.path().join("usr/local/bin/hidden"),
+        )
+        .unwrap();
+        symlink("versions/v1", root.path().join("opt/tool/current")).unwrap();
+
+        for (name, expected) in [("tool", "visible"), ("hidden", "hidden")] {
+            let invocation = Path::new("/usr/local/bin").join(name);
+            let mut config = SandboxConfig {
+                workspace_dir: root.path().join("workspace"),
+                network: NetworkMode::None,
+                ..bwrap_config()
+            };
+            for dir in ["usr/local/bin", "usr/local/share"] {
+                config.extra_mounts.push(Mount {
+                    host: root.path().join(dir),
+                    container: Path::new("/").join(dir),
+                    read_only: true,
+                });
+            }
+            let destination = resolve_visible_host_path_at(&invocation, root.path());
+            if name == "hidden" {
+                config.extra_mounts.push(Mount {
+                    host: root
+                        .path()
+                        .join("usr/local/bin/hidden")
+                        .canonicalize()
+                        .unwrap(),
+                    container: destination,
+                    read_only: true,
+                });
+            }
+            let args = wrap_command(&[invocation.display().to_string()], &config);
+            let output = std::process::Command::new(&args[0])
+                .args(&args[1..])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+        }
     }
 
     #[test]
