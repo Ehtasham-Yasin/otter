@@ -335,7 +335,7 @@ mod tests {
                 "host"
             );
             write_script(&host.join("probe"), &format!(
-                "test ! -e '{}' && test \"$PWD\" = /workspace && test \"$HOME\" = /home/sandbox && touch written",
+                "test ! -e '{}' && test \"$PWD\" = /workspace && test \"$HOME\" = /home/sandbox && ! ( : </dev/tty ) 2>/dev/null && touch written",
                 host.join("secret").display()
             ));
             assert_eq!(
