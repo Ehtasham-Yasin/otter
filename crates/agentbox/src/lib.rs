@@ -59,11 +59,9 @@ pub fn wrap_command(command: &[String], config: &SandboxConfig) -> Vec<String> {
 /// a fixture to exercise merged and split /usr layouts.
 fn wrap_bwrap(command: &[String], config: &SandboxConfig, host_root: &Path) -> Vec<String> {
     let mut args: Vec<String> = vec!["bwrap".into(), "--die-with-parent".into()];
-    if !config.tty {
-        // Detaches from the controlling terminal so the sandbox can't inject
-        // keystrokes into it (TIOCSTI).
-        args.push("--new-session".into());
-    }
+    // Unlike Podman, bwrap does not allocate a separate PTY for tty mode.
+    // Always detach so the sandbox cannot inject host keystrokes (TIOCSTI).
+    args.push("--new-session".into());
     args.push("--unshare-all".into());
     if matches!(config.network, NetworkMode::Bridge) {
         args.push("--share-net".into());
@@ -554,6 +552,18 @@ mod tests {
 
     fn cmd(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn bwrap_always_detaches_from_the_controlling_terminal() {
+        for tty in [false, true] {
+            let config = SandboxConfig {
+                tty,
+                ..bwrap_config()
+            };
+            let args = wrap_command(&cmd(&["sh"]), &config);
+            assert!(args.contains(&"--new-session".to_string()));
+        }
     }
 
     #[test]
