@@ -707,6 +707,36 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn bwrap_dns_preserves_var_run_alias() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        for dir in ["etc", "var", "run/NetworkManager"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(
+            root.join("run/NetworkManager/resolv.conf"),
+            "nameserver 127.0.0.53\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../run", root.join("var/run")).unwrap();
+        std::os::unix::fs::symlink(
+            "../var/run/NetworkManager/resolv.conf",
+            root.join("etc/resolv.conf"),
+        )
+        .unwrap();
+        let args = wrap_bwrap(&cmd(&["true"]), &bwrap_config(), &root);
+        assert!(has_seq(
+            &args,
+            &[
+                "--ro-bind-try",
+                "/run/NetworkManager/resolv.conf",
+                "/var/run/NetworkManager/resolv.conf"
+            ]
+        ));
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn visible_host_links_stop_at_the_first_hidden_target() {
         use std::os::unix::fs::symlink;
 
