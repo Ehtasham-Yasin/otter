@@ -211,7 +211,7 @@ fn expose_host_binary(
         return args;
     }
     let found = if program.is_absolute() {
-        Some(program.to_path_buf())
+        is_executable(program).then(|| program.to_path_buf())
     } else {
         std::env::split_paths(host_path)
             .map(|dir| working_dir.join(dir).join(program))
@@ -258,6 +258,24 @@ fn is_executable(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn expose_host_binary_does_not_mount_invalid_absolute_commands() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("not-executable");
+        std::fs::write(&file, "private data").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        for program in [Path::new("/.."), root.path(), &file] {
+            let command = vec![program.display().to_string()];
+            let mut mounts = vec![];
+            let args = expose_host_binary(&command, "", None, &mut mounts, root.path());
+            assert_eq!(args, command);
+            assert!(mounts.is_empty());
+        }
+    }
 
     #[test]
     #[cfg(unix)]
