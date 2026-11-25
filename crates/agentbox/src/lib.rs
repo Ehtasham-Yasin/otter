@@ -98,15 +98,13 @@ fn wrap_bwrap(command: &[String], config: &SandboxConfig, host_root: &Path) -> V
         .map(String::from),
     );
     if matches!(config.network, NetworkMode::Bridge) {
-        // /etc/resolv.conf usually points into /run, which is a fresh tmpfs here.
-        args.extend(
-            [
-                "--ro-bind-try",
-                "/run/systemd/resolve",
-                "/run/systemd/resolve",
-            ]
-            .map(String::from),
-        );
+        // Preserve the target of /etc/resolv.conf even outside the visible /etc.
+        if let Ok(resolver) = host_root.join("etc/resolv.conf").canonicalize() {
+            if let Ok(relative) = resolver.strip_prefix(host_root) {
+                let target = Path::new("/").join(relative).display().to_string();
+                args.extend(["--ro-bind-try".into(), target.clone(), target]);
+            }
+        }
     }
 
     args.extend([
@@ -583,16 +581,44 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn bwrap_bridge_shares_network_and_dns() {
         // GIVEN
         let config = bwrap_config();
+        for resolver in [
+            "etc/resolv.conf",
+            "run/systemd/resolve/stub-resolv.conf",
+            "run/NetworkManager/resolv.conf",
+            "run/resolvconf/resolv.conf",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path().canonicalize().unwrap();
+            let target = root.join(resolver);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(&target, "nameserver 127.0.0.53\n").unwrap();
+            if resolver != "etc/resolv.conf" {
+                std::fs::create_dir(root.join("etc")).unwrap();
+                std::os::unix::fs::symlink(format!("../{resolver}"), root.join("etc/resolv.conf"))
+                    .unwrap();
+            }
 
-        // WHEN
-        let args = wrap_command(&cmd(&["true"]), &config);
+            // WHEN
+            let args = wrap_bwrap(&cmd(&["true"]), &config, &root);
 
-        // THEN
-        assert!(has_seq(&args, &["--share-net"]));
-        assert!(has_seq(&args, &["--ro-bind-try", "/run/systemd/resolve"]));
+            // THEN
+            assert!(has_seq(&args, &["--share-net"]));
+            let destination = format!("/{resolver}");
+            assert!(has_seq(
+                &args,
+                &["--ro-bind-try", &destination, &destination]
+            ));
+            let isolated = SandboxConfig {
+                network: NetworkMode::None,
+                ..config.clone()
+            };
+            let args = wrap_bwrap(&cmd(&["true"]), &isolated, &root);
+            assert!(!args.contains(&destination));
+        }
     }
 
     #[test]
