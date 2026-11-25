@@ -178,7 +178,7 @@ pub fn build_subprocess_command(
 
 /// The bwrap sandbox only sees the host's /usr and /etc, so tools installed
 /// elsewhere (e.g. `claude` under ~/.local or linuxbrew) would be missing. Resolve
-/// the program on the host PATH and bind its directory read-only at the same path;
+/// the program on the host PATH and bind its file read-only at the same path;
 /// the agent then runs the exact version the host has.
 ///
 /// Programs that don't resolve on the host PATH are left alone; they may be
@@ -203,13 +203,11 @@ fn expose_host_binary(
         .iter()
         .any(|prefix| resolved.starts_with(prefix));
     if !already_visible {
-        if let Some(dir) = resolved.parent() {
-            mounts.push(agentbox::Mount {
-                host: dir.to_path_buf(),
-                container: dir.to_path_buf(),
-                read_only: true,
-            });
-        }
+        mounts.push(agentbox::Mount {
+            host: resolved.clone(),
+            container: resolved.clone(),
+            read_only: true,
+        });
     }
     let mut args = cmd_args.to_vec();
     args[0] = resolved.display().to_string();
@@ -222,7 +220,7 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn expose_host_binary_mounts_dir_of_resolved_symlink_target() {
+    fn expose_host_binary_mounts_only_resolved_symlink_target() {
         // GIVEN a tool installed outside /usr and linked from a PATH dir
         let root = tempfile::tempdir().unwrap();
         let root = root.path().canonicalize().unwrap();
@@ -247,8 +245,8 @@ mod tests {
             vec![versions.join("2.1.0").display().to_string(), "-p".into()]
         );
         assert_eq!(mounts.len(), 1);
-        assert_eq!(mounts[0].host, versions);
-        assert_eq!(mounts[0].container, versions);
+        assert_eq!(mounts[0].host, versions.join("2.1.0"));
+        assert_eq!(mounts[0].container, versions.join("2.1.0"));
         assert!(mounts[0].read_only);
     }
 

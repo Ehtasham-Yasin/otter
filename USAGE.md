@@ -471,13 +471,14 @@ The presence of `[sandbox]` enables sandboxing for all shell and agent steps. To
 backend = "bwrap"
 ```
 
-Runs steps with [bubblewrap](https://github.com/containers/bubblewrap) instead of Podman, the same mechanism Claude Code and Codex CLI use for their own sandboxes. There is no image to build or keep current: the sandbox sees the host's `/usr` and `/etc` read-only, and the program a step runs (e.g. `claude`) is resolved on the host `PATH` and its directory bind-mounted read-only. Agents therefore run the exact version installed on the host.
+Runs steps with [bubblewrap](https://github.com/containers/bubblewrap) instead of Podman, the same mechanism Claude Code and Codex CLI use for their own sandboxes. There is no image to build or keep current: the sandbox sees the host's `/usr` and `/etc` read-only, and the program a step runs (e.g. `claude`) is resolved on the host `PATH` and its executable file bind-mounted read-only. Agents therefore run the exact version installed on the host.
 
 The layout matches the Podman backend: the workspace at `/workspace`, companion scripts at `/opt/scripts`, a fresh `/home/sandbox`, and tmpfs `/tmp` and `/run`. Everything else, including your home directory and the sockets under `/run/user` (D-Bus, keyring, SSH agent), is not visible. Each sandbox gets its own PID, IPC and network namespaces; `network = "bridge"` keeps the host network.
 
 **Limitations:**
 - Requires `bwrap` on `PATH`. On Ubuntu 24.04+, unprivileged user namespaces are restricted by AppArmor; the `bwrap-userns-restrict` profile from the `apparmor-profiles` package allows `bwrap`.
 - Only the step's own program is exposed. Tools a step calls indirectly (e.g. `sh -c "claude ..."`) must live under `/usr` or be invoked directly.
+- Programs outside the system directories that need adjacent files require an explicit mount for those files.
 - `[resources] cpu_quota` is not supported yet.
 
 ### Per-step override
