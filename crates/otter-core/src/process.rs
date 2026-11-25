@@ -431,16 +431,36 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn expose_host_binary_skips_mount_for_system_binaries() {
-        // GIVEN
-        let mut mounts = vec![];
+    fn expose_host_binary_handles_merged_and_split_usr_system_paths() {
+        let mut checked = 0;
+        for dir in ["/usr/bin", "/bin"] {
+            let invocation = Path::new(dir).join("sh");
+            if !is_executable(&invocation) {
+                continue;
+            }
+            checked += 1;
+            let resolved = invocation.canonicalize().unwrap();
+            let mut mounts = vec![];
+            let args = expose_host_binary(&["sh".into()], dir, None, &mut mounts);
 
-        // WHEN
-        let args = expose_host_binary(&["sh".into()], "/usr/bin:/bin", None, &mut mounts);
-
-        // THEN
-        assert!(args[0].starts_with("/usr/"), "resolved to {}", args[0]);
-        assert!(mounts.is_empty());
+            assert_eq!(args[0], invocation.to_str().unwrap());
+            if dir == "/usr/bin" && (resolved.starts_with("/usr") || resolved.starts_with("/etc")) {
+                assert!(mounts.is_empty());
+            } else {
+                assert_eq!(mounts.len(), 1);
+                assert_eq!(mounts[0].host, resolved);
+                assert_eq!(
+                    mounts[0].container,
+                    if dir == "/usr/bin" {
+                        resolved
+                    } else {
+                        invocation
+                    }
+                );
+                assert!(mounts[0].read_only);
+            }
+        }
+        assert!(checked > 0, "expected a system sh on this Unix host");
     }
 
     #[test]
