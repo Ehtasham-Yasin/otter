@@ -213,7 +213,7 @@ fn expose_host_binary(
     } else {
         std::env::split_paths(host_path)
             .map(|dir| dir.join(program))
-            .find(|p| p.is_file())
+            .find(|p| is_executable(p))
     };
     let Some(resolved) = found.and_then(|p| p.canonicalize().ok()) else {
         return cmd_args.to_vec();
@@ -318,6 +318,8 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn expose_host_binary_mounts_only_resolved_symlink_target() {
+        use std::os::unix::fs::PermissionsExt;
+
         // GIVEN a tool installed outside /usr and linked from a PATH dir
         let root = tempfile::tempdir().unwrap();
         let root = root.path().canonicalize().unwrap();
@@ -326,6 +328,11 @@ mod tests {
         std::fs::create_dir_all(&versions).unwrap();
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(versions.join("2.1.0"), "").unwrap();
+        std::fs::set_permissions(
+            versions.join("2.1.0"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
         std::os::unix::fs::symlink(versions.join("2.1.0"), bin.join("claude")).unwrap();
         let mut mounts = vec![];
 
@@ -346,6 +353,45 @@ mod tests {
         assert_eq!(mounts[0].host, versions.join("2.1.0"));
         assert_eq!(mounts[0].container, versions.join("2.1.0"));
         assert!(mounts[0].read_only);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn expose_host_binary_skips_non_executable_path_candidates() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let dirs: Vec<_> = ["directory", "nonexecutable", "executable"]
+            .iter()
+            .map(|name| root.path().join(name))
+            .collect();
+        for dir in &dirs {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::create_dir(dirs[0].join("tool")).unwrap();
+        for (dir, mode) in [(&dirs[1], 0o644), (&dirs[2], 0o755)] {
+            let path = dir.join("tool");
+            std::fs::write(&path, "").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let host_path = std::env::join_paths(&dirs).unwrap();
+        let mut mounts = vec![];
+        let args = expose_host_binary(
+            &["tool".into()],
+            host_path.to_str().unwrap(),
+            None,
+            &mut mounts,
+        );
+        assert_eq!(
+            args[0],
+            dirs[2]
+                .join("tool")
+                .canonicalize()
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        assert_eq!(mounts.len(), 1);
     }
 
     #[test]
