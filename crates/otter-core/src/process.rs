@@ -195,6 +195,9 @@ fn expose_host_binary(
     mounts: &mut Vec<agentbox::Mount>,
 ) -> Vec<String> {
     let program = Path::new(&cmd_args[0]);
+    if program.is_relative() && cmd_args[0].contains('/') {
+        return cmd_args.to_vec();
+    }
     if !cmd_args[0].contains('/')
         && scripts_dir.is_some_and(|dir| is_executable(&dir.join(program)))
     {
@@ -245,6 +248,34 @@ fn is_executable(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn expose_host_binary_leaves_relative_paths_for_workspace_resolution() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let host = tempfile::tempdir().unwrap();
+        std::fs::create_dir(host.path().join("tools")).unwrap();
+        for program in ["git", "tools/git"] {
+            let path = host.path().join(program);
+            std::fs::write(&path, "").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for program in ["./git", "tools/git"] {
+            let mut mounts = vec![];
+            let command = vec![program.into(), "status".into()];
+            assert_eq!(
+                expose_host_binary(
+                    &command,
+                    host.path().to_str().unwrap(),
+                    Some(host.path()),
+                    &mut mounts,
+                ),
+                command,
+            );
+            assert!(mounts.is_empty());
+        }
+    }
 
     #[test]
     #[cfg(unix)]
