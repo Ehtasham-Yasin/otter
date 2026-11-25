@@ -260,6 +260,102 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires bwrap and permission to create user namespaces"]
+    fn bwrap_live_executable_resolution_and_isolation() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let scripts = root.path().join("scripts");
+        let host = root.path().join("host");
+        for dir in [&workspace, &scripts, &host] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let write_script = |path: &Path, body: &str| {
+            std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_script(&workspace.join("tool"), "printf workspace");
+        write_script(&scripts.join("tool"), "printf companion");
+        write_script(&host.join("tool"), "printf host");
+        std::fs::write(host.join("secret"), "must remain hidden").unwrap();
+        symlink("tool", host.join("current")).unwrap();
+        symlink("current", host.join("alias")).unwrap();
+
+        let run = |command: Vec<String>, path: &str, companions: bool, tty: bool| {
+            let mut config = agentbox::SandboxConfig {
+                backend: agentbox::Backend::Bwrap,
+                image: None,
+                workspace_dir: workspace.clone(),
+                extra_mounts: vec![],
+                network: agentbox::NetworkMode::None,
+                cpus: None,
+                env_vars: vec![("HOME".into(), "/home/sandbox".into())],
+                tty,
+            };
+            let scripts_dir = companions.then_some(scripts.as_path());
+            if companions {
+                config.extra_mounts.push(agentbox::Mount {
+                    host: scripts.clone(),
+                    container: "/opt/scripts".into(),
+                    read_only: true,
+                });
+            }
+            let args = expose_host_binary(
+                &command,
+                path,
+                scripts_dir,
+                &mut config.extra_mounts,
+                &workspace,
+            );
+            let wrapped = agentbox::wrap_command(&args, &config);
+            let output = std::process::Command::new(&wrapped[0])
+                .args(&wrapped[1..])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{command:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+
+        for tty in [false, true] {
+            assert_eq!(
+                run(vec!["tool".into()], host.to_str().unwrap(), true, tty),
+                "companion"
+            );
+            assert_eq!(
+                run(vec!["./tool".into()], host.to_str().unwrap(), true, tty),
+                "workspace"
+            );
+            for path in ["", "."] {
+                assert_eq!(run(vec!["tool".into()], path, false, tty), "workspace");
+            }
+            assert_eq!(
+                run(vec!["alias".into()], host.to_str().unwrap(), false, tty),
+                "host"
+            );
+            write_script(&host.join("probe"), &format!(
+                "test ! -e '{}' && test \"$PWD\" = /workspace && test \"$HOME\" = /home/sandbox && touch written",
+                host.join("secret").display()
+            ));
+            assert_eq!(
+                run(
+                    vec![host.join("probe").display().to_string()],
+                    "",
+                    false,
+                    tty
+                ),
+                ""
+            );
+            assert!(workspace.join("written").exists());
+        }
+    }
+
+    #[test]
     #[cfg(unix)]
     fn expose_host_binary_does_not_mount_invalid_absolute_commands() {
         use std::os::unix::fs::PermissionsExt;
