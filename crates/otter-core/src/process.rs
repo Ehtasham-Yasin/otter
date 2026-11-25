@@ -183,8 +183,8 @@ pub fn build_subprocess_command(
 
 /// The bwrap sandbox only sees the host's /usr and /etc, so tools installed
 /// elsewhere (e.g. `claude` under ~/.local or linuxbrew) would be missing. Resolve
-/// the program on the host PATH and bind its file read-only at the invocation path;
-/// the agent then runs the exact version the host has.
+/// the program on the host PATH and bind its file read-only. Symlinked programs
+/// get a standalone path with the original basename, avoiding hidden link targets.
 ///
 /// Programs that don't resolve on the host PATH are left alone; they may be
 /// companion scripts that only exist on the sandbox PATH.
@@ -222,22 +222,22 @@ fn expose_host_binary(
         return cmd_args.to_vec();
     };
     let visible = |path: &Path| path.starts_with("/usr") || path.starts_with("/etc");
-    if !visible(&invocation) || !visible(&resolved) {
-        // Visible symlinks need their target mounted. Elsewhere, expose the file
-        // directly at its invocation path without exposing its parent directory.
-        let destination = if visible(&invocation) {
-            resolved.clone()
-        } else {
-            invocation.clone()
-        };
+    // Even a visible final target may be reached through hidden intermediate
+    // symlinks. Bypass the whole chain while retaining the applet name in argv[0].
+    let destination = if invocation != resolved {
+        Path::new("/opt/otter/bin").join(invocation.file_name().unwrap())
+    } else {
+        invocation.clone()
+    };
+    if destination != invocation || !visible(&invocation) {
         mounts.push(agentbox::Mount {
             host: resolved,
-            container: destination,
+            container: destination.clone(),
             read_only: true,
         });
     }
     let mut args = cmd_args.to_vec();
-    args[0] = invocation.display().to_string();
+    args[0] = destination.display().to_string();
     args
 }
 
@@ -293,7 +293,8 @@ mod tests {
         let scripts = tempfile::tempdir().unwrap();
         let host = tempfile::tempdir().unwrap();
         let companion = scripts.path().join("git");
-        let host_binary = host.path().join("git");
+        let host = host.path().canonicalize().unwrap();
+        let host_binary = host.join("git");
         std::fs::write(&companion, "#!/bin/sh\n").unwrap();
         std::fs::write(&host_binary, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&host_binary, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -306,7 +307,7 @@ mod tests {
             let mut mounts = vec![];
             let args = expose_host_binary(
                 &["git".into(), "status".into()],
-                host.path().to_str().unwrap(),
+                host.to_str().unwrap(),
                 Some(scripts.path()),
                 &mut mounts,
             );
@@ -350,13 +351,41 @@ mod tests {
         );
 
         // THEN
-        assert_eq!(
-            args,
-            vec![bin.join("claude").display().to_string(), "-p".into()]
-        );
+        assert_eq!(args, vec!["/opt/otter/bin/claude".to_string(), "-p".into()]);
         assert_eq!(mounts.len(), 1);
         assert_eq!(mounts[0].host, versions.join("2.1.0"));
-        assert_eq!(mounts[0].container, bin.join("claude"));
+        assert_eq!(mounts[0].container, Path::new("/opt/otter/bin/claude"));
+        assert!(mounts[0].read_only);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn expose_host_binary_bypasses_hidden_intermediate_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("usr/bin");
+        let hidden = root.path().join("opt/tool");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", hidden.join("current")).unwrap();
+        std::os::unix::fs::symlink("../../opt/tool/current", bin.join("sh")).unwrap();
+        let mut mounts = vec![];
+        let args = expose_host_binary(
+            &[
+                bin.join("sh").display().to_string(),
+                "-c".into(),
+                "true".into(),
+            ],
+            "",
+            None,
+            &mut mounts,
+        );
+
+        // The command names the mounted file directly; none of the symlink chain
+        // is needed in the sandbox, and the shell applet still sees the name sh.
+        assert_eq!(args[0], "/opt/otter/bin/sh");
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].container, Path::new(&args[0]));
+        assert_eq!(mounts[0].host, Path::new("/bin/sh").canonicalize().unwrap());
         assert!(mounts[0].read_only);
     }
 
@@ -376,11 +405,11 @@ mod tests {
             );
             assert_eq!(
                 args,
-                vec![alias.display().to_string(), "-c".into(), "true".into()]
+                vec!["/opt/otter/bin/sh".to_string(), "-c".into(), "true".into()]
             );
             assert_eq!(mounts.len(), 1);
             assert_eq!(mounts[0].host, alias.canonicalize().unwrap());
-            assert_eq!(mounts[0].container, alias);
+            assert_eq!(mounts[0].container, Path::new("/opt/otter/bin/sh"));
             assert!(mounts[0].read_only);
         }
     }
@@ -391,9 +420,10 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
         let dirs: Vec<_> = ["directory", "nonexecutable", "executable"]
             .iter()
-            .map(|name| root.path().join(name))
+            .map(|name| root.join(name))
             .collect();
         for dir in &dirs {
             std::fs::create_dir(dir).unwrap();
@@ -443,20 +473,18 @@ mod tests {
             let mut mounts = vec![];
             let args = expose_host_binary(&["sh".into()], dir, None, &mut mounts);
 
-            assert_eq!(args[0], invocation.to_str().unwrap());
-            if dir == "/usr/bin" && (resolved.starts_with("/usr") || resolved.starts_with("/etc")) {
+            let destination = if invocation != resolved {
+                PathBuf::from("/opt/otter/bin/sh")
+            } else {
+                invocation.clone()
+            };
+            assert_eq!(args[0], destination.to_str().unwrap());
+            if dir == "/usr/bin" && invocation == resolved {
                 assert!(mounts.is_empty());
             } else {
                 assert_eq!(mounts.len(), 1);
                 assert_eq!(mounts[0].host, resolved);
-                assert_eq!(
-                    mounts[0].container,
-                    if dir == "/usr/bin" {
-                        resolved
-                    } else {
-                        invocation
-                    }
-                );
+                assert_eq!(mounts[0].container, destination);
                 assert!(mounts[0].read_only);
             }
         }
